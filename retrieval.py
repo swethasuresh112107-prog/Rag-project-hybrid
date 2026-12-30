@@ -9,6 +9,8 @@ import chromadb
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
+from rerank import rerank
+
 CHUNKS = Path("data/chunks.jsonl")
 MODEL = "BAAI/bge-small-en-v1.5"
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
@@ -68,7 +70,7 @@ class Retriever:
         return [self.ids[i] for i in best if scores[i] > 0]
 
     def search(self, query, k=5, mode="hybrid"):
-        """Return the top k chunks. mode: hybrid, dense or bm25."""
+        """Return the top k chunks. mode: hybrid, dense, bm25, or rerank."""
         if not query.strip():
             return []
         if mode == "dense":
@@ -78,6 +80,10 @@ class Retriever:
         elif mode == "hybrid":
             pool = max(k, 20)
             ids = rrf([self.dense(query, pool), self.keyword(query, pool)])[:k]
+        elif mode == "rerank":
+            pool = max(k * 4, 20)
+            candidates = self.search(query, k=pool, mode="hybrid")
+            return rerank(query, candidates, k=k, text_of=lambda c: f"{c['section']}\n\n{c['text']}")
         else:
             raise ValueError(f"unknown mode: {mode}")
         return [self.chunks[i] for i in ids]
@@ -87,7 +93,7 @@ if __name__ == "__main__":
     assert rrf([["a", "b"], ["b", "c"]])[0] == "b"
     question = " ".join(sys.argv[1:]) or "How does dependency injection work in FastAPI?"
     retriever = Retriever()
-    for mode in ("dense", "bm25", "hybrid"):
+    for mode in ("dense", "bm25", "hybrid", "rerank"):
         print(f"\n=== {mode} ===")
         for n, c in enumerate(retriever.search(question, mode=mode), 1):
             print(f"{n}. {c['section']}\n   {c['url']}")

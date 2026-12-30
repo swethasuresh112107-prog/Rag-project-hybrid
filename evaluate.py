@@ -5,7 +5,7 @@ from pathlib import Path
 from retrieval import Retriever
 
 K = 5
-MODES = ("dense", "bm25", "hybrid")
+MODES = ("dense", "bm25", "hybrid", "rerank")
 
 
 def main():
