@@ -1,92 +1,143 @@
-"""Hybrid retrieval: ChromaDB (dense) + BM25 (keyword), merged with Reciprocal Rank Fusion."""
-import hashlib
+"""Turn the FastAPI Markdown docs into chunks in data/chunks.jsonl."""
 import json
 import re
-import sys
 from pathlib import Path
 
-import chromadb
-from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
-
-CHUNKS = Path("data/chunks.jsonl")
-MODEL = "BAAI/bge-small-en-v1.5"
-QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
-
-
-def tokenize(text):
-    return re.findall(r"[a-z0-9_]+", text.lower())
+REPO = Path("fastapi")
+DOCS = REPO / "docs/en/docs"
+# reference/ is generated from docstrings, the others are not technical help
+SKIP = {"reference", "release-notes.md", "fastapi-people.md", "external-links.md",
+        "_llm-test.md", "translation-banner.md", "agent-banner.md"}
+MAX_CHARS = 1500  # shortcut: rough stand-in for 512 tokens, check with the tokenizer in Part 2
+INCLUDE = re.compile(r"\{\*\s*(\S+)(.*?)\*\}|\{!>?\s*(\S+?)\s*!\}")
+HEADING = re.compile(r"(#{1,6})\s+(.*?)(?:\s*\{\s*#([\w-]+)\s*\})?\s*$")
 
 
-def rrf(rankings, k=60):
-    """Merge ranked id lists; ids ranked high in several lists come first."""
-    scores = {}
-    for ranking in rankings:
-        for rank, chunk_id in enumerate(ranking, 1):
-            scores[chunk_id] = scores.get(chunk_id, 0) + 1 / (k + rank)
-    return sorted(scores, key=scores.get, reverse=True)
+def read_include(match):
+    """Return the source code that an include directive points to."""
+    path = (REPO / "docs/en" / (match[1] or match[3])).resolve()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    ranges = re.search(r"ln\[([\d:,]+)\]", match[2] or "")
+    if ranges:
+        picked = []
+        for part in ranges[1].split(","):
+            start, _, end = part.partition(":")
+            picked += lines[int(start) - 1 : int(end or start)]
+        lines = picked
+    return "\n".join(lines)
 
 
-class Retriever:
-    def __init__(self):
-        if not CHUNKS.is_file():
-            raise SystemExit(f"{CHUNKS} not found. Run: python ingest.py")
-        raw = CHUNKS.read_bytes()
-        chunks = [json.loads(line) for line in raw.decode("utf-8").splitlines()]
-        self.chunks = {c["id"]: c for c in chunks}
-        self.ids = list(self.chunks)
-        texts = [f"{c['section']}\n\n{c['text']}" for c in chunks]
-        self.bm25 = BM25Okapi([tokenize(t) for t in texts])
-        self.model = SentenceTransformer(MODEL)
+def expand(line):
+    match = INCLUDE.search(line)
+    if not match:
+        return line
+    code = read_include(match)
+    # {* *} needs its own code fence; {! !} already sits inside one
+    return f"```python\n{code}\n```" if match[1] else code
 
-        # A new chunks file or model gives a new fingerprint, which triggers a rebuild
-        fingerprint = hashlib.sha256(MODEL.encode() + raw).hexdigest()
-        client = chromadb.PersistentClient(path="chroma_db")
-        self.collection = client.get_or_create_collection("docs", metadata={"hnsw:space": "cosine"})
-        if (self.collection.metadata or {}).get("fingerprint") != fingerprint:
-            client.delete_collection("docs")
-            self.collection = client.create_collection("docs", metadata={"hnsw:space": "cosine"})
-            self._index(texts)
-            # Saved last, so an interrupted build is redone on the next run
-            self.collection.modify(metadata={"fingerprint": fingerprint})
 
-    def _index(self, texts):
-        limit = self.model.max_seq_length
-        long = sum(len(ids) > limit for ids in self.model.tokenizer(texts, verbose=False)["input_ids"])
-        print(f"Indexing {len(texts)} chunks ({long} exceed {limit} tokens and will be truncated)")
-        vectors = self.model.encode(texts, normalize_embeddings=True, show_progress_bar=True)
-        for i in range(0, len(texts), 1000):
-            self.collection.add(ids=self.ids[i : i + 1000], embeddings=vectors[i : i + 1000].tolist())
-
-    def dense(self, query, k=20):
-        vector = self.model.encode(QUERY_PREFIX + query, normalize_embeddings=True)
-        return self.collection.query(query_embeddings=[vector.tolist()], n_results=k)["ids"][0]
-
-    def keyword(self, query, k=20):
-        scores = self.bm25.get_scores(tokenize(query))
-        best = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:k]
-        return [self.ids[i] for i in best if scores[i] > 0]
-
-    def search(self, query, k=5, mode="hybrid"):
-        """Return the top k chunks. mode: hybrid, dense or bm25."""
-        if not query.strip():
-            return []
-        if mode == "dense":
-            ids = self.dense(query, k)
-        elif mode == "bm25":
-            ids = self.keyword(query, k)
-        elif mode == "hybrid":
-            ids = rrf([self.dense(query), self.keyword(query)])[:k]
+def sections(text):
+    """Yield (heading path, anchor, body) for each heading."""
+    path, anchor, body, fenced = [], "", [], False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        heading = None if fenced else HEADING.match(line)
+        if heading:
+            yield path, anchor, "\n".join(body).strip()
+            level = len(heading[1])
+            path = path[: level - 1] + [heading[2]]
+            anchor, body = heading[3] or "", []
         else:
-            raise ValueError(f"unknown mode: {mode}")
-        return [self.chunks[i] for i in ids]
+            body.append(expand(line))
+    yield path, anchor, "\n".join(body).strip()
+
+
+def blocks(body):
+    """Yield paragraphs and whole code blocks."""
+    current, fence = [], ""
+    for line in body.splitlines():
+        mark = re.match(r"\s*(`{3,})", line)
+        if not fence and (mark or not line.strip()):
+            if current:
+                yield "\n".join(current)
+            current = []
+        if mark and not fence:
+            fence = mark[1]
+            current.append(line)
+        elif mark and line.strip() == fence:
+            current.append(line)
+            yield "\n".join(current)
+            current, fence = [], ""
+        elif fence or line.strip():
+            current.append(line)
+    if current:
+        yield "\n".join(current)
+
+
+def units(block):
+    """Cut an oversized block into parts, keeping code fences balanced."""
+    if len(block) <= MAX_CHARS:
+        return [block]
+    lines, opener, closer = block.splitlines(), "", ""
+    if lines[0].startswith("```"):
+        opener, closer, lines = lines[0] + "\n", "\n```", lines[1:-1]
+    room = MAX_CHARS - len(opener) - len(closer)
+    parts, current = [], ""
+    for line in lines:
+        for start in range(0, max(len(line), 1), room):
+            bit = line[start : start + room]
+            if current and len(current) + 1 + len(bit) > room:
+                parts.append(current)
+                current = ""
+            current = f"{current}\n{bit}" if current else bit
+    return [opener + part + closer for part in parts + [current]]
+
+
+def split(body):
+    """Pack paragraphs and code blocks into pieces of at most MAX_CHARS."""
+    body = re.sub(r"</?(?:font|span|div)\b[^>]*>", "", body)  # terminal colouring
+    pieces, current = [], ""
+    for block in blocks(body):
+        for unit in units(block):
+            if current and len(current) + 2 + len(unit) > MAX_CHARS:
+                pieces.append(current)
+                current = ""
+            current = f"{current}\n\n{unit}" if current else unit
+    return pieces + [current] if current else pieces
+
+
+def main():
+    if not DOCS.is_dir():
+        raise SystemExit(f"{DOCS} not found. Clone the FastAPI repository first.")
+    chunks = []
+    for file in sorted(DOCS.rglob("*.md")):
+        rel = file.relative_to(DOCS)
+        if rel.parts[0] in SKIP:
+            continue
+        page = rel.with_suffix("").as_posix().removesuffix("index").rstrip("/")
+        url = f"https://fastapi.tiangolo.com/{page}/".replace(".com//", ".com/")
+        for path, anchor, body in sections(file.read_text(encoding="utf-8")):
+            for n, piece in enumerate(split(body)):
+                chunks.append({
+                    "id": f"{rel.as_posix()}#{anchor or len(chunks)}:{n}",
+                    "file": rel.as_posix(),
+                    "section": " > ".join(path),
+                    "url": url + (f"#{anchor}" if anchor else ""),
+                    "text": piece,
+                })
+    assert chunks, "no chunks produced"
+    assert max(len(c["text"]) for c in chunks) <= MAX_CHARS, "chunk too long"
+    assert len({c["id"] for c in chunks}) == len(chunks), "duplicate chunk ids"
+    assert not any(re.search(r"^\s*\{\*\s", c["text"], re.M) for c in chunks), "unexpanded code include"
+    Path("data").mkdir(exist_ok=True)
+    with open("data/chunks.jsonl", "w", encoding="utf-8") as out:
+        out.writelines(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks)
+    longest = max(len(c["text"]) for c in chunks)
+    print(f"{len(chunks)} chunks from {len({c['file'] for c in chunks})} files, longest {longest} chars")
+    sample = next((c for c in chunks if c["file"] == "tutorial/first-steps.md" and "```python" in c["text"]), chunks[0])
+    print(f"\n{sample['section']}\n{sample['url']}\n\n{sample['text']}")
 
 
 if __name__ == "__main__":
-    assert rrf([["a", "b"], ["b", "c"]])[0] == "b"
-    question = " ".join(sys.argv[1:]) or "How does dependency injection work in FastAPI?"
-    retriever = Retriever()
-    for mode in ("dense", "bm25", "hybrid"):
-        print(f"\n=== {mode} ===")
-        for n, c in enumerate(retriever.search(question, mode=mode), 1):
-            print(f"{n}. {c['section']}\n   {c['url']}")
+    main()
