@@ -1,10 +1,11 @@
-"""Turn the FastAPI Markdown docs into chunks in data/chunks.jsonl."""
+"""Turn the FastAPI Markdown docs and any PDFs into chunks in data/chunks.jsonl."""
 import json
 import re
 from pathlib import Path
 
 REPO = Path("fastapi")
 DOCS = REPO / "docs/en/docs"
+PDFS = Path("pdfs")  # put PDF files here (subfolders are fine)
 # reference/ is generated from docstrings, the others are not technical help
 SKIP = {"reference", "release-notes.md", "fastapi-people.md", "external-links.md",
         "_llm-test.md", "translation-banner.md", "agent-banner.md"}
@@ -36,7 +37,7 @@ def expand(line):
     return f"```python\n{code}\n```" if match[1] else code
 
 
-def sections(text):
+def sections(text, includes=True):
     """Yield (heading path, anchor, body) for each heading."""
     path, anchor, body, fenced = [], "", [], False
     for line in text.splitlines():
@@ -46,10 +47,11 @@ def sections(text):
         if heading:
             yield path, anchor, "\n".join(body).strip()
             level = len(heading[1])
-            path = path[: level - 1] + [heading[2]]
+            title = heading[2].replace("**", "").strip()  # PDF headings are often bold
+            path = path[: level - 1] + [title]
             anchor, body = heading[3] or "", []
         else:
-            body.append(expand(line))
+            body.append(expand(line) if includes else line)
     yield path, anchor, "\n".join(body).strip()
 
 
@@ -107,29 +109,79 @@ def split(body):
     return pieces + [current] if current else pieces
 
 
-def main():
+def add_chunks(chunks, text, file, url, title="", includes=True):
+    """Split one document and append its chunks."""
+    for path, anchor, body in sections(text, includes):
+        for n, piece in enumerate(split(body)):
+            chunks.append({
+                "id": f"{file}#{anchor or len(chunks)}:{n}",
+                "file": file,
+                "section": " > ".join(path) or title,
+                "url": url + (f"#{anchor}" if anchor else ""),
+                "text": piece,
+            })
+
+
+def add_markdown(chunks):
     if not DOCS.is_dir():
         raise SystemExit(f"{DOCS} not found. Clone the FastAPI repository first.")
-    chunks = []
     for file in sorted(DOCS.rglob("*.md")):
         rel = file.relative_to(DOCS)
         if rel.parts[0] in SKIP:
             continue
         page = rel.with_suffix("").as_posix().removesuffix("index").rstrip("/")
         url = f"https://fastapi.tiangolo.com/{page}/".replace(".com//", ".com/")
-        for path, anchor, body in sections(file.read_text(encoding="utf-8")):
-            for n, piece in enumerate(split(body)):
-                chunks.append({
-                    "id": f"{rel.as_posix()}#{anchor or len(chunks)}:{n}",
-                    "file": rel.as_posix(),
-                    "section": " > ".join(path),
-                    "url": url + (f"#{anchor}" if anchor else ""),
-                    "text": piece,
-                })
+        add_chunks(chunks, file.read_text(encoding="utf-8"), rel.as_posix(), url)
+
+
+def add_pdfs(chunks):
+   
+    files = sorted(p for p in PDFS.rglob("*") if p.suffix.lower() == ".pdf")
+    if not files:
+        return
+    import pymupdf4llm  # only needed when there are PDFs
+
+    for file in files:
+        rel = "pdfs/" + file.relative_to(PDFS).as_posix()
+        before = len(chunks)
+        try:
+            text = pymupdf4llm.to_markdown(str(file))
+            add_chunks(chunks, text, rel, url="", title=file.stem, includes=False)
+        except Exception as error:  # one bad PDF should not stop the run
+            print(f"WARNING: could not read {rel}: {error}")
+            continue
+        if len(chunks) == before:
+            print(f"WARNING: no text from {rel} (scanned PDF?)")
+        else:
+            print(f"{rel}: {len(chunks) - before} chunks\n  first: {chunks[before]['text'][:200]!r}")
+
+
+def chunk_file(path: Path, rel: str | None = None) -> list[dict]:
+    """Chunk an uploaded .md, .txt, or .pdf file using the project's chunking rules."""
+    file_id = rel or path.name
+    ext = path.suffix.lower()
+    chunks = []
+    if ext in {".md", ".txt"}:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        add_chunks(chunks, text, file_id, url="", title=path.stem, includes=False)
+    elif ext == ".pdf":
+        import pymupdf4llm
+
+        text = pymupdf4llm.to_markdown(str(path))
+        add_chunks(chunks, text, file_id, url="", title=path.stem, includes=False)
+    else:
+        raise ValueError(f"Unsupported file type: {ext}")
+    return chunks
+
+
+def main():
+    chunks = []
+    add_markdown(chunks)
+    assert not any(re.search(r"^\s*\{\*\s", c["text"], re.M) for c in chunks), "unexpanded code include"
+    add_pdfs(chunks)
     assert chunks, "no chunks produced"
     assert max(len(c["text"]) for c in chunks) <= MAX_CHARS, "chunk too long"
     assert len({c["id"] for c in chunks}) == len(chunks), "duplicate chunk ids"
-    assert not any(re.search(r"^\s*\{\*\s", c["text"], re.M) for c in chunks), "unexpanded code include"
     Path("data").mkdir(exist_ok=True)
     with open("data/chunks.jsonl", "w", encoding="utf-8") as out:
         out.writelines(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks)

@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import sys
+import threading
 from pathlib import Path
 
 import chromadb
@@ -40,6 +41,7 @@ class Retriever:
         texts = [f"{c['section']}\n\n{c['text']}" for c in chunks]
         self.bm25 = BM25Okapi([tokenize(t) for t in texts])
         self.model = SentenceTransformer(MODEL)
+        self._lock = threading.Lock()
 
         # A new chunks file or model gives a new fingerprint, which triggers a rebuild
         fingerprint = hashlib.sha256(MODEL.encode() + raw).hexdigest()
@@ -59,6 +61,34 @@ class Retriever:
         vectors = self.model.encode(texts, normalize_embeddings=True, show_progress_bar=True)
         for i in range(0, len(texts), 1000):
             self.collection.add(ids=self.ids[i : i + 1000], embeddings=vectors[i : i + 1000].tolist())
+
+    def add_chunks(self, new_chunks):
+        """Append new chunks to chunks.jsonl, ChromaDB, and BM25 without restarting."""
+        if not new_chunks:
+            return 0
+        with self._lock:
+            new_ids = [c["id"] for c in new_chunks]
+            new_texts = [f"{c['section']}\n\n{c['text']}" for c in new_chunks]
+            vectors = self.model.encode(new_texts, normalize_embeddings=True)
+
+            with open(CHUNKS, "a", encoding="utf-8") as out:
+                out.writelines(json.dumps(c, ensure_ascii=False) + "\n" for c in new_chunks)
+
+            for i in range(0, len(new_texts), 1000):
+                self.collection.add(
+                    ids=new_ids[i : i + 1000],
+                    embeddings=vectors[i : i + 1000].tolist(),
+                )
+
+            for c in new_chunks:
+                self.chunks[c["id"]] = c
+            self.ids = list(self.chunks)
+            all_texts = [f"{c['section']}\n\n{c['text']}" for c in self.chunks.values()]
+            self.bm25 = BM25Okapi([tokenize(t) for t in all_texts])
+
+            fingerprint = hashlib.sha256(MODEL.encode() + CHUNKS.read_bytes()).hexdigest()
+            self.collection.modify(metadata={"fingerprint": fingerprint})
+        return len(new_chunks)
 
     def dense(self, query, k=20):
         vector = self.model.encode(QUERY_PREFIX + query, normalize_embeddings=True)
